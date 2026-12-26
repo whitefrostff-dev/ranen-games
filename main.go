@@ -1371,7 +1371,7 @@ func main() {
 			w.Header().Set("Cache-Control", "public, max-age=604800")
 			http.ServeFile(w, r, p[1:])
 			return
-		case "/models/car.json", "/models/police.json", "/models/knight.json", "/models/roman.json","/models/viking.json","/models/warrior.json","/models/horse.json","/models/f16.json","/models/j10.json","/models/gripen.json","/models/j35.json":
+		case "/models/car.json", "/models/police.json", "/models/knight.json", "/models/roman.json", "/models/ruin.json", "/models/egypt.json", "/models/spartan.json", "/models/saxon.json", "/models/tactical.json", "/models/heli.json","/models/viking.json","/models/warrior.json","/models/horse.json","/models/f16.json","/models/j10.json","/models/gripen.json","/models/j35.json":
 			w.Header().Set("Cache-Control", "public, max-age=604800")
 			http.ServeFile(w, r, p[1:])
 			return
@@ -8229,7 +8229,17 @@ type Realm struct {
 	Lv   map[string]int     `json:"lv"`
 	Last int64              `json:"last"`
 }
+type VoiceReport struct {
+	Time       int64  `json:"time"`
+	By, Target string
+}
+type SkinBag struct {
+	Own  map[string]bool `json:"own"`
+	City string          `json:"city"`
+}
 type Ext11 struct {
+	Skins map[string]*SkinBag `json:"skins,omitempty"`
+	VoiceReports []VoiceReport `json:"voiceReports,omitempty"`
 	Realms     map[string]*Realm          `json:"realms,omitempty"`
 	Battles    map[string]*EmpireBattle   `json:"empireBattles"`
 	Inventory  map[string]map[string]int  `json:"raceInventory"`
@@ -8779,7 +8789,7 @@ func extraEmpire() {
 		b := in(r)
 		g := x11().Battles[b["id"]]
 		valid := map[string]bool{"roman": true, "knight": true, "viking": true, "warrior": true}
-		if !empireMember(g, u.ID) || !valid[b["look"]] {
+		if !empireMember(g, u.ID) || !(valid[b["look"]] || ownsSkin(u.ID, b["look"])) {
 			fail(w, 400, "That army is not available")
 			return
 		}
@@ -12722,6 +12732,10 @@ func acAdminH(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	mu.Lock()
+	reports := []string{}
+	for _, v := range x11().VoiceReports {
+		reports = append(reports, cxName(v.By)+" reported "+cxName(v.Target)+" · "+time.Unix(v.Time, 0).UTC().Format("02 Jan 15:04"))
+	}
 	houses, damaged := 0, 0
 	for _, p := range x18().Land {
 		if p.House == nil {
@@ -12754,7 +12768,7 @@ func acAdminH(w http.ResponseWriter, r *http.Request) {
 		total += len(ps)
 		lobbies = append(lobbies, map[string]any{"id": id, "players": ps})
 	}
-	js(w, map[string]any{"lobbies": lobbies, "players": total, "houses": houses, "damaged": damaged})
+	js(w, map[string]any{"lobbies": lobbies, "players": total, "houses": houses, "damaged": damaged, "reports": reports})
 }
 
 // ---- Air Battle Royale online matches (30 players at most) ----
@@ -12762,16 +12776,19 @@ type airP struct {
 	ID, Name, Jet        string
 	X, Y, Z, H           float64
 	HP, Max, Slot, Kills int
+	Team, Lives         int   // team battles: two sides, one respawn each
+	down                int64 // when this aircraft was shot down
 	seen, shot, repair   int64 // unix milliseconds
 }
 type airM struct {
 	Seed, Start int64
+	Teams       bool
 	P           map[string]*airP
 }
 
 var airMu sync.Mutex
 var airMatches = []*airM{}
-var airArmour = map[string]int{"f16": 100, "j10": 90, "gripen": 140, "j35": 110}
+var airArmour = map[string]int{"f16": 100, "j10": 90, "gripen": 140, "j35": 110, "heli": 100, "gunship": 160}
 
 func airSyncH(w http.ResponseWriter, r *http.Request) {
 	who := acAuth(w, r)
@@ -12781,6 +12798,7 @@ func airSyncH(w http.ResponseWriter, r *http.Request) {
 	var b struct {
 		X, Y, Z, H, V float64
 		Jet, Hit      string
+		Mode          string
 		Crash         int
 		Leave         bool
 	}
@@ -12824,13 +12842,13 @@ func airSyncH(w http.ResponseWriter, r *http.Request) {
 	}
 	if m == nil {
 		for _, x := range airMatches {
-			if len(x.P) < 30 && (x.Start == 0 || ms < x.Start) {
+			if len(x.P) < 30 && x.Teams == (b.Mode == "team") && (x.Start == 0 || ms < x.Start) {
 				m = x
 				break
 			}
 		}
 		if m == nil {
-			m = &airM{Seed: ms%9000 + 1, P: map[string]*airP{}}
+			m = &airM{Seed: ms%9000 + 1, Teams: b.Mode == "team", P: map[string]*airP{}}
 			airMatches = append(airMatches, m)
 		}
 		used := map[int]bool{}
@@ -12847,6 +12865,9 @@ func airSyncH(w http.ResponseWriter, r *http.Request) {
 		}
 		a := float64(slot) / 30 * 6.283
 		m.P[who.ID] = &airP{ID: who.ID, Name: who.Name, Jet: b.Jet, X: math.Cos(a) * 720, Y: 6, Z: math.Sin(a) * 720, HP: hp, Max: hp, Slot: slot, seen: ms}
+		if m.Teams {
+			m.P[who.ID].Team, m.P[who.ID].Lives = slot%2, 1
+		}
 	}
 	me := m.P[who.ID]
 	me.seen = ms
@@ -12864,7 +12885,7 @@ func airSyncH(w http.ResponseWriter, r *http.Request) {
 		if b.Crash > 0 && b.Crash <= 50 {
 			me.HP -= b.Crash
 		}
-		if t := m.P[b.Hit]; t != nil && t != me && t.HP > 0 && ms-me.shot >= 200 && math.Hypot(t.X-me.X, t.Z-me.Z) < 280 {
+		if t := m.P[b.Hit]; t != nil && t != me && t.HP > 0 && !(m.Teams && t.Team == me.Team) && ms-me.shot >= 200 && math.Hypot(t.X-me.X, t.Z-me.Z) < 280 {
 			me.shot = ms
 			t.HP -= 12
 			t.repair = 0
@@ -12891,6 +12912,16 @@ func airSyncH(w http.ResponseWriter, r *http.Request) {
 			me.repair = 0
 		}
 	}
+	// respawn at your own base five seconds after being shot down
+	if began && me.HP <= 0 && me.Lives > 0 {
+		if me.down == 0 {
+			me.down = ms
+		} else if ms-me.down >= 5000 {
+			a := float64(me.Slot) / 30 * 6.283
+			me.X, me.Y, me.Z = math.Cos(a)*720, 6, math.Sin(a)*720
+			me.HP, me.Lives, me.down = me.Max, me.Lives-1, 0
+		}
+	}
 	others, alive, winner := []*airP{}, 0, ""
 	for _, p := range m.P {
 		if p.HP > 0 {
@@ -12904,6 +12935,18 @@ func airSyncH(w http.ResponseWriter, r *http.Request) {
 	if !began || alive != 1 {
 		winner = ""
 	}
+	won := winner == me.ID && winner != ""
+	lost := false
+	if m.Teams {
+		sides := map[int]bool{}
+		for _, p := range m.P {
+			if p.HP > 0 || (p.Lives > 0 && ms-p.seen <= 8000) {
+				sides[p.Team] = true
+			}
+		}
+		won = began && len(sides) == 1 && sides[me.Team]
+		lost = began && !sides[me.Team]
+	}
 	wait := -1
 	if m.Start > 0 {
 		wait = int((m.Start - ms + 999) / 1000)
@@ -12913,7 +12956,7 @@ func airSyncH(w http.ResponseWriter, r *http.Request) {
 		repair = 3 - float64(ms-me.repair)/1000
 	}
 	js(w, map[string]any{"seed": m.Seed, "slot": me.Slot, "wait": wait, "began": began, "hp": me.HP, "kills": me.Kills,
-		"alive": alive, "total": len(m.P), "winner": winner == me.ID && winner != "", "repair": repair, "players": others})
+		"alive": alive, "total": len(m.P), "winner": won, "lost": lost, "lives": me.Lives, "team": me.Team, "teams": m.Teams, "repair": repair, "players": others})
 }
 
 func acJoinH(w http.ResponseWriter, r *http.Request) {
@@ -13162,6 +13205,140 @@ var acVoice = map[string]*acVoiceE{} // guarded by acMu
 
 // acVoiceH relays voice-call setup between players in the same lobby who both turned their mic on.
 // Audio goes directly between the players and never passes through this server.
+// voiceRoom finds who the player may talk to: city lobby, air match (own team only in team
+// battles) or empire battle. Blocked players are left out in both directions.
+func voiceRoom(id string) (string, []string) {
+	room, ids := "", []string{}
+	acMu.Lock()
+	if rm := acRooms[acWhere[id]]; rm != nil && rm.P[id] != nil {
+		room = "city:" + rm.ID
+		for other := range rm.P {
+			ids = append(ids, other)
+		}
+	}
+	acMu.Unlock()
+	if room == "" {
+		airMu.Lock()
+		for _, m := range airMatches {
+			if me := m.P[id]; me != nil && time.Now().UnixMilli()-me.seen < 8000 {
+				room = fmt.Sprintf("air:%p", m)
+				for other, p := range m.P {
+					if !m.Teams || p.Team == me.Team {
+						ids = append(ids, other)
+					}
+				}
+				break
+			}
+		}
+		airMu.Unlock()
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if room == "" {
+		for _, e := range x11().Battles {
+			if e.Status == "active" && empireMember(e, id) {
+				room, ids = "empire:"+e.ID, []string{e.Host, e.Opponent}
+				break
+			}
+		}
+	}
+	out := []string{}
+	me := S.Users[id]
+	for _, other := range ids {
+		o := S.Users[other]
+		if me != nil && o != nil && !has(me.Blocked, other) && !has(o.Blocked, id) {
+			out = append(out, other)
+		}
+	}
+	return room, out
+}
+
+// voiceReportH records a complaint about a player's voice chat for admins to review.
+func voiceReportH(w http.ResponseWriter, r *http.Request) {
+	who := acAuth(w, r)
+	if who == nil {
+		return
+	}
+	var b struct {
+		ID string `json:"id"`
+	}
+	if !acBody(w, r, &b) {
+		return
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if S.Users[b.ID] == nil || b.ID == who.ID {
+		fail(w, 400, "Invalid user")
+		return
+	}
+	x := x11()
+	for _, v := range x.VoiceReports {
+		if v.By == who.ID && v.Target == b.ID && now()-v.Time < 3600 {
+			js(w, map[string]any{"ok": true})
+			return
+		}
+	}
+	x.VoiceReports = append(x.VoiceReports, VoiceReport{Time: now(), By: who.ID, Target: b.ID})
+	if len(x.VoiceReports) > 200 {
+		x.VoiceReports = x.VoiceReports[len(x.VoiceReports)-200:]
+	}
+	save()
+	js(w, map[string]any{"ok": true})
+}
+
+// Amlink Store characters. The server owns the prices.
+var skinPrice = map[string]int{"tactical": 500, "egypt": 400, "spartan": 600, "saxon": 300}
+
+func ownsSkin(id, k string) bool {
+	b := x11().Skins[id]
+	return b != nil && b.Own[k]
+}
+
+func skinsH(w http.ResponseWriter, r *http.Request) {
+	who := acAuth(w, r)
+	if who == nil {
+		return
+	}
+	var in struct {
+		Buy  string  `json:"buy"`
+		Wear *string `json:"wear"`
+	}
+	if r.Method == "POST" && !acBody(w, r, &in) {
+		return
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	x := x11()
+	if x.Skins == nil {
+		x.Skins = map[string]*SkinBag{}
+	}
+	bag := x.Skins[who.ID]
+	if bag == nil {
+		bag = &SkinBag{Own: map[string]bool{}}
+		x.Skins[who.ID] = bag
+	}
+	if in.Buy != "" {
+		price, ok := skinPrice[in.Buy]
+		if !ok || bag.Own[in.Buy] {
+			fail(w, 400, "That item is not for sale")
+			return
+		}
+		u := S.Users[who.ID]
+		if !spendCoins(u, gpf(who.ID), price) {
+			fail(w, 402, "Not enough Ran Coins")
+			return
+		}
+		bag.Own[in.Buy] = true
+		ledger(who.ID, spentAmt(u, price), "city", "Amlink Store: "+in.Buy)
+		save()
+	}
+	if in.Wear != nil && (*in.Wear == "" || (*in.Wear == "tactical" && bag.Own["tactical"])) {
+		bag.City = *in.Wear
+		save()
+	}
+	js(w, map[string]any{"own": bag.Own, "city": bag.City, "price": skinPrice})
+}
+
 func acVoiceH(w http.ResponseWriter, r *http.Request) {
 	who := acAuth(w, r)
 	if who == nil {
@@ -13176,11 +13353,16 @@ func acVoiceH(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "Bad request")
 		return
 	}
+	room, members := voiceRoom(who.ID)
+	nameOf := map[string]string{}
+	mu.Lock()
+	for _, id := range members {
+		nameOf[id] = cxName(id)
+	}
+	mu.Unlock()
 	acMu.Lock()
 	defer acMu.Unlock()
-	room := acWhere[who.ID]
-	rm := acRooms[room]
-	if !b.On || rm == nil || rm.P[who.ID] == nil {
+	if !b.On || room == "" {
 		delete(acVoice, who.ID)
 		js(w, map[string]any{"peers": []string{}, "msgs": []string{}, "me": who.ID})
 		return
@@ -13191,21 +13373,10 @@ func acVoiceH(w http.ResponseWriter, r *http.Request) {
 		acVoice[who.ID] = me
 	}
 	me.Seen = now()
-	blocked := func(a, c string) bool {
-		p := rm.P[a]
-		if p != nil {
-			for _, x := range p.Blocked {
-				if x == c {
-					return true
-				}
-			}
-		}
-		return false
-	}
 	peers := []string{}
-	for id := range rm.P {
+	for _, id := range members {
 		v := acVoice[id]
-		if id != who.ID && v != nil && v.Room == room && now()-v.Seen < 8 && !blocked(id, who.ID) && !blocked(who.ID, id) {
+		if id != who.ID && v != nil && v.Room == room && now()-v.Seen < 8 {
 			peers = append(peers, id)
 		}
 	}
@@ -13214,13 +13385,17 @@ func acVoiceH(w http.ResponseWriter, r *http.Request) {
 			acVoice[id].Inbox = append(acVoice[id].Inbox, map[string]string{"from": who.ID, "data": b.Data})
 		}
 	}
+	names := map[string]string{}
+	for _, id := range peers {
+		names[id] = nameOf[id]
+	}
 	msgs := me.Inbox
 	if b.To != "" {
 		msgs = nil // only the regular poll empties the inbox
 	} else {
 		me.Inbox = nil
 	}
-	js(w, map[string]any{"peers": peers, "msgs": msgs, "me": who.ID})
+	js(w, map[string]any{"peers": peers, "msgs": msgs, "me": who.ID, "names": names})
 }
 
 func acEmoteH(w http.ResponseWriter, r *http.Request) {
@@ -14360,7 +14535,7 @@ func acJanitor() {
 
 func init() {
 	for path, h := range map[string]http.HandlerFunc{
-		"/api/city/join": acJoinH, "/api/city/worlds": acWorldsH, "/api/city/lobbies": acLobbiesH, "/api/city/admin": acAdminH, "/api/air/sync": airSyncH, "/api/city/sync": acSyncH, "/api/city/emote": acEmoteH, "/api/city/voice": acVoiceH, "/api/city/zone": acZoneH,
+		"/api/city/join": acJoinH, "/api/city/worlds": acWorldsH, "/api/city/lobbies": acLobbiesH, "/api/city/admin": acAdminH, "/api/air/sync": airSyncH, "/api/city/sync": acSyncH, "/api/city/emote": acEmoteH, "/api/city/voice": acVoiceH, "/api/store/skins": skinsH, "/api/city/voicereport": voiceReportH, "/api/city/zone": acZoneH,
 		"/api/city/leave": acLeaveH, "/api/city/me": acMeH, "/api/city/look": acLookH, "/api/city/car": acCarH, "/api/city/land": acLandH, "/api/city/landbuy": acLandBuyH, "/api/city/landbuild": acLandBuildH, "/api/city/landhouse": acLandHouseH, "/api/city/housefight": acHouseFightH, "/api/city/alerts": acAlertsH, "/api/city/landcollect": acLandCollectH, "/api/city/landsell": acLandSellH, "/api/city/apt": acAptH,
 		"/api/city/aptview": acAptViewH, "/api/city/buy": acBuyH, "/api/city/report": acReportH, "/api/city/homes": acHomesH, "/api/city/reports": acReportsH,
 		"/api/city/reward": acRewardH,
