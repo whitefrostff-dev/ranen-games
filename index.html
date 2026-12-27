@@ -5378,7 +5378,7 @@ try{
  prog(45,'Building the district…');
  renderer=new THREE.WebGLRenderer({antialias:QS[Q].aa,powerPreference:'low-power',stencil:false,alpha:false});
  renderer.outputColorSpace=THREE.SRGBColorSpace;renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.08;root.insertBefore(renderer.domElement,root.firstChild);
- scene=new THREE.Scene();const intCol=new THREE.Color(0x1b2230);const skyTex=(()=>{const c=document.createElement('canvas');c.width=4;c.height=256;const g=c.getContext('2d'),gr=g.createLinearGradient(0,0,0,256);const W=window.AM_WORLD();gr.addColorStop(0,W.sky[0]);gr.addColorStop(.6,W.sky[1]);gr.addColorStop(1,W.sky[2]);g.fillStyle=gr;g.fillRect(0,0,4,256);const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;return t})();scene.background=skyTex;scene.fog=new THREE.Fog(W.sky[2],30,QS[Q].fog);
+ scene=new THREE.Scene();const intCol=new THREE.Color(0x1b2230);const skyTex=(()=>{const c=document.createElement('canvas');c.width=4;c.height=256;const g=c.getContext('2d'),gr=g.createLinearGradient(0,0,0,256);const W=window.AM_WORLD();gr.addColorStop(0,W.sky[0]);gr.addColorStop(.6,W.sky[1]);gr.addColorStop(1,W.sky[2]);g.fillStyle=gr;g.fillRect(0,0,4,256);const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;return t})();scene.background=skyTex;scene.fog=new THREE.Fog(window.AM_WORLD().sky[2],30,QS[Q].fog);
  camera=new THREE.PerspectiveCamera(58,1,.1,1400);
  const sun=new THREE.DirectionalLight(0xfff1d5,2.4);sun.position.set(30,50,20);scene.add(sun,sun.target,new THREE.HemisphereLight(0xeaf6ff,0x55705a,1.5));
  window.AM_DECOR(THREE,scene,()=>camera);
@@ -12123,7 +12123,7 @@ o.onclick=e=>{const k=e.target.closest('button')?.dataset.d;if(!k)return;o.remov
 const live=g=>{const L=[],R=[],spin=[];g.traverse?.(o=>{if(o.name==='legL')L.push(o);if(o.name==='legR')R.push(o);if(o.name==='rotor')spin.push(o)});const first=g.children?.[0];if(!first||!(L.length||spin.length))return g;
 let px=0,pz=0,ph=0,amp=0,last=0;first.frustumCulled=false;first.onBeforeRender=()=>{const now=performance.now();if(now-last<8)return;last=now;const e=g.matrixWorld.elements,d=Math.hypot(e[12]-px,e[14]-pz);px=e[12];pz=e[14];
 amp+=((d>.004&&d<3?1:0)-amp)*.15;ph+=Math.min(d,.4)*3.5;const a=Math.sin(ph)*.65*amp;L.forEach(o=>o.rotation.x=a);R.forEach(o=>o.rotation.x=-a);spin.forEach(o=>o.rotation.y+=.5)};return g};
-window.AM_MODEL=(T,name)=>{cache[name]=cache[name]||fetch('/models/'+name+'.json').then(r=>{if(!r.ok)throw new Error(name+' model missing');return r.json()}).catch(e=>{delete cache[name];throw e});
+window.AM_MODEL=(T,name)=>{cache[name]=cache[name]||fetch('/models/'+name+'.json').then(r=>{if(!r.ok)throw new Error('error '+r.status);return r.json()}).catch(e=>{delete cache[name];try{toast('⚠️ Could not load models/'+name+'.json ('+e.message+')')}catch(_){}throw e});
 return cache[name].then(parts=>{if(built[name])return live(built[name].clone(true));const G=new T.Group();const PEOPLE=/roman|knight|viking|warrior|egypt|spartan|saxon|tactical/.test(name);for(const p of parts){const buf=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0)).buffer,geo=new T.BufferGeometry();
 geo.setAttribute('position',new T.BufferAttribute(new Float32Array(buf(p.p)),3));geo.setAttribute('uv',new T.BufferAttribute(new Float32Array(buf(p.u)),2));geo.setIndex(new T.BufferAttribute(new Uint32Array(buf(p.i)),1));geo.computeVertexNormals();
 const mat=new T.MeshStandardMaterial({roughness:.55,metalness:.15,side:2});mat.color.setRGB(p.c[0],p.c[1],p.c[2]);
