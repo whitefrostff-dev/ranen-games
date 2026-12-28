@@ -1372,8 +1372,14 @@ func main() {
 			http.ServeFile(w, r, p[1:])
 			return
 		case "/models/car.json", "/models/police.json", "/models/knight.json", "/models/roman.json", "/models/ruin.json", "/models/egypt.json", "/models/spartan.json", "/models/saxon.json", "/models/tactical.json", "/models/heli.json","/models/viking.json","/models/warrior.json","/models/horse.json","/models/f16.json","/models/j10.json","/models/gripen.json","/models/j35.json":
-			w.Header().Set("Cache-Control", "public, max-age=604800")
-			http.ServeFile(w, r, p[1:])
+			name := p[1:]
+			if _, err := os.Stat(name); err != nil {
+				name = strings.TrimPrefix(name, "models/")
+			}
+			if _, err := os.Stat(name); err == nil {
+				w.Header().Set("Cache-Control", "public, max-age=604800")
+			}
+			http.ServeFile(w, r, name)
 			return
 		case "/privacy", "/terms":
 			http.ServeFile(w, r, p[1:]+".html")
@@ -12518,6 +12524,8 @@ func acR2(v float64) float64 { return math.Round(v*100) / 100 }
 const acCap = 15 // real players per lobby (NPCs do not count)
 
 type acPlayer struct {
+	Hurt, Died int              // damage taken and times knocked out
+	HitBy      map[string]int64 // attacker id -> last hit (unix ms)
 	Tok                    string // login session that owns this character
 	ID, Name, Zone         string
 	X, Z, R, Half, Y       float64
@@ -13287,7 +13295,7 @@ func voiceReportH(w http.ResponseWriter, r *http.Request) {
 }
 
 // Amlink Store characters. The server owns the prices.
-var skinPrice = map[string]int{"tactical": 500, "egypt": 400, "spartan": 600, "saxon": 300}
+var skinPrice = map[string]int{"armour": 800, "goldcar": 400, "tactical": 500, "egypt": 400, "spartan": 600, "saxon": 300}
 
 func ownsSkin(id, k string) bool {
 	b := x11().Skins[id]
@@ -13337,6 +13345,61 @@ func skinsH(w http.ResponseWriter, r *http.Request) {
 		save()
 	}
 	js(w, map[string]any{"own": bag.Own, "city": bag.City, "price": skinPrice})
+}
+
+// acHurtH handles City combat. A player reports being shot; their guards may then strike
+// back, but only at someone who hit them in the last 8 seconds.
+func acHurtH(w http.ResponseWriter, r *http.Request) {
+	who := acAuth(w, r)
+	if who == nil {
+		return
+	}
+	var b struct {
+		From  string `json:"from"`
+		Guard string `json:"guard"`
+	}
+	if r.Method == "POST" && !acBody(w, r, &b) {
+		return
+	}
+	mu.Lock()
+	armour := map[string]bool{who.ID: ownsSkin(who.ID, "armour"), b.Guard: ownsSkin(b.Guard, "armour")}
+	mu.Unlock()
+	acMu.Lock()
+	defer acMu.Unlock()
+	rm := acRooms[acWhere[who.ID]]
+	if rm == nil || rm.P[who.ID] == nil {
+		js(w, map[string]any{"hp": 100, "died": 0})
+		return
+	}
+	me, ms := rm.P[who.ID], time.Now().UnixMilli()
+	hit := func(p *acPlayer, n int) {
+		if armour[p.ID] {
+			n = n * 7 / 10
+		}
+		p.Hurt += n
+		if p.Hurt >= 100 {
+			p.Hurt, p.Died, p.X, p.Z = 0, p.Died+1, 0, 8
+		}
+	}
+	if a := rm.P[b.From]; a != nil && a != me && a.Zone == "out" && me.Zone == "out" && math.Hypot(a.X-me.X, a.Z-me.Z) < 80 {
+		if me.HitBy == nil {
+			me.HitBy = map[string]int64{}
+		}
+		if ms-me.HitBy[a.ID] >= 350 {
+			me.HitBy[a.ID] = ms
+			hit(me, 10)
+		}
+	}
+	if a := rm.P[b.Guard]; a != nil && a != me && a.Zone == "out" && ms-me.HitBy[a.ID] < 8000 {
+		if a.HitBy == nil {
+			a.HitBy = map[string]int64{}
+		}
+		if ms-a.HitBy["guard:"+me.ID] >= 700 {
+			a.HitBy["guard:"+me.ID] = ms
+			hit(a, 15)
+		}
+	}
+	js(w, map[string]any{"hp": 100 - me.Hurt, "died": me.Died})
 }
 
 func acVoiceH(w http.ResponseWriter, r *http.Request) {
@@ -14535,7 +14598,7 @@ func acJanitor() {
 
 func init() {
 	for path, h := range map[string]http.HandlerFunc{
-		"/api/city/join": acJoinH, "/api/city/worlds": acWorldsH, "/api/city/lobbies": acLobbiesH, "/api/city/admin": acAdminH, "/api/air/sync": airSyncH, "/api/city/sync": acSyncH, "/api/city/emote": acEmoteH, "/api/city/voice": acVoiceH, "/api/store/skins": skinsH, "/api/city/voicereport": voiceReportH, "/api/city/zone": acZoneH,
+		"/api/city/join": acJoinH, "/api/city/worlds": acWorldsH, "/api/city/lobbies": acLobbiesH, "/api/city/admin": acAdminH, "/api/air/sync": airSyncH, "/api/city/sync": acSyncH, "/api/city/emote": acEmoteH, "/api/city/voice": acVoiceH, "/api/city/hurt": acHurtH, "/api/store/skins": skinsH, "/api/city/voicereport": voiceReportH, "/api/city/zone": acZoneH,
 		"/api/city/leave": acLeaveH, "/api/city/me": acMeH, "/api/city/look": acLookH, "/api/city/car": acCarH, "/api/city/land": acLandH, "/api/city/landbuy": acLandBuyH, "/api/city/landbuild": acLandBuildH, "/api/city/landhouse": acLandHouseH, "/api/city/housefight": acHouseFightH, "/api/city/alerts": acAlertsH, "/api/city/landcollect": acLandCollectH, "/api/city/landsell": acLandSellH, "/api/city/apt": acAptH,
 		"/api/city/aptview": acAptViewH, "/api/city/buy": acBuyH, "/api/city/report": acReportH, "/api/city/homes": acHomesH, "/api/city/reports": acReportsH,
 		"/api/city/reward": acRewardH,
