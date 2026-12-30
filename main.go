@@ -13261,6 +13261,355 @@ func voiceRoom(id string) (string, []string) {
 	return room, out
 }
 
+// ---- War of Four Kingdoms: up to 4 players, decided entirely by the server ----
+type warP struct {
+	ID, Name, Kingdom, Look, Weapon, Armour, Mount, Strat, Target, Move string
+	Melee, Arch, X, Y                                                   float64
+	GX, GY, WX, WY                                                      float64 // ordered point and second wing
+	Wing                                                                bool
+	WTarget                                                             string
+	Slot                                                                int
+	Castle, Out                                                         bool
+	seen                                                                int64
+}
+type warEv struct {
+	N           int
+	About, Text string
+}
+type warR struct {
+	Code, Winner string
+	P            []*warP
+	Started      bool
+	Events       []warEv
+	tick         int64
+}
+
+var warMu sync.Mutex
+var warRooms = map[string]*warR{}
+var warHomes = [4][2]float64{{12, 12}, {88, 88}, {88, 12}, {12, 88}}
+
+// each strategy: the weapon it needs, attack, defence, reach, and the strategy it beats
+var warStrats = map[string]struct {
+	Weapon        string
+	Atk, Def, Far float64
+	Beats         string
+}{
+	"Shield Wall": {"sword", .85, 1.35, 7, "Arrow Storm"}, "Testudo": {"sword", .7, 1.5, 7, "Skirmish"}, "Crescent": {"sword", 1.15, 1, 7, "Loose Order"},
+	"Phalanx": {"spear", 1, 1.3, 9, "Cavalry Charge"}, "Schiltron": {"spear", .85, 1.4, 9, "Wedge"},
+	"Arrow Storm": {"bow", 1.25, .8, 26, "Phalanx"}, "Skirmish": {"bow", 1, .95, 22, "Berserker Rush"}, "Feigned Retreat": {"bow", 1.1, 1, 16, "Crescent"},
+	"Berserker Rush": {"axe", 1.45, .75, 7, "Shield Wall"}, "Hammer and Anvil": {"axe", 1.25, 1, 7, "Schiltron"},
+	"Cavalry Charge": {"lance", 1.35, .85, 8, "Feigned Retreat"}, "Wedge": {"lance", 1.25, 1, 8, "Testudo"}, "Loose Order": {"lance", 1, 1.15, 8, "Hammer and Anvil"},
+}
+
+func (rm *warR) say(about, text string) {
+	n := 1
+	if l := len(rm.Events); l > 0 {
+		n = rm.Events[l-1].N + 1
+	}
+	rm.Events = append(rm.Events, warEv{n, about, text})
+	if len(rm.Events) > 12 {
+		rm.Events = rm.Events[1:]
+	}
+}
+
+func (rm *warR) find(id string) *warP {
+	for _, p := range rm.P {
+		if p.ID == id {
+			return p
+		}
+	}
+	return nil
+}
+
+func (rm *warR) step(dt float64) {
+	engaged := map[string]int{}
+	loss := map[string]float64{}
+	for _, a := range rm.P {
+		if a.Out {
+			continue
+		}
+		s := warStrats[a.Strat]
+		tx, ty, stop := a.X, a.Y, 0.0
+		if t := rm.find(a.Target); a.Move == "attack" && t != nil && !t.Out {
+			tx, ty, stop = t.X, t.Y, s.Far*.8
+			if a.Melee > a.Arch {
+				stop = 5
+			}
+		}
+		if a.Move == "go" {
+			tx, ty, stop = a.GX, a.GY, 0
+		}
+		if a.Move == "castle" {
+			tx, ty = warHomes[a.Slot][0], warHomes[a.Slot][1]
+		}
+		speed := 4.0
+		if a.Mount == "horse" {
+			speed = 5
+		} else if a.Mount == "chariot" {
+			speed = 4.6
+		}
+		if d := math.Hypot(tx-a.X, ty-a.Y); d > stop+.2 {
+			m := math.Min(speed*dt, d-stop)
+			a.X += (tx - a.X) / d * m
+			a.Y += (ty - a.Y) / d * m
+		}
+		a.Castle = a.Move == "castle" && math.Hypot(a.X-warHomes[a.Slot][0], a.Y-warHomes[a.Slot][1]) < 1
+	}
+	// each army fights as one body, or two when it has been split
+	type body struct {
+		p       *warP
+		x, y, f float64
+		target  string
+		main    bool
+	}
+	bodies := []body{}
+	for _, p := range rm.P {
+		if p.Out {
+			continue
+		}
+		if !p.Wing {
+			bodies = append(bodies, body{p, p.X, p.Y, 1, p.Target, true})
+			continue
+		}
+		if t := rm.find(p.WTarget); t != nil && !t.Out && t != p {
+			if d := math.Hypot(t.X-p.WX, t.Y-p.WY); d > 5 {
+				m := math.Min(4*dt, d-5)
+				p.WX += (t.X - p.WX) / d * m
+				p.WY += (t.Y - p.WY) / d * m
+			}
+		}
+		bodies = append(bodies, body{p, p.X, p.Y, .5, p.Target, true}, body{p, p.WX, p.WY, .5, p.WTarget, false})
+	}
+	for _, a := range bodies {
+		for _, b := range bodies {
+			if a.p == b.p {
+				continue
+			}
+			s, d := warStrats[a.p.Strat], math.Hypot(a.x-b.x, a.y-b.y)
+			power := 0.0
+			if d <= 8 {
+				power = a.p.Melee * a.f * .022
+			}
+			if d <= math.Max(s.Far, 20) && (d <= 8 || a.target == b.p.ID || (a.main && a.p.Castle)) {
+				power += a.p.Arch * a.f * .018
+			}
+			if power == 0 {
+				continue
+			}
+			power *= s.Atk
+			if s.Beats == b.p.Strat {
+				power *= 1.3
+			}
+			if a.p.Mount == "chariot" {
+				power *= 1.1
+			}
+			if engaged[b.p.ID] > 0 {
+				power *= 1.35 // flanked
+			}
+			def := warStrats[b.p.Strat].Def
+			if b.p.Armour == "chain" {
+				def *= 1.1
+			} else if b.p.Armour == "plate" {
+				def *= 1.2
+			}
+			if b.main && b.p.Castle {
+				def *= 1.6
+			}
+			engaged[b.p.ID]++
+			loss[b.p.ID] += power / def * dt * b.f
+		}
+	}
+	for _, p := range rm.P {
+		n := p.Melee + p.Arch
+		if p.Out || loss[p.ID] == 0 {
+			continue
+		}
+		left := math.Max(0, n-loss[p.ID])
+		p.Melee, p.Arch = p.Melee*left/n, p.Arch*left/n
+		if left < 1 {
+			p.Out = true
+			if p.Castle {
+				rm.say("", p.Kingdom+" fell in the siege of their castle")
+			} else {
+				rm.say("", p.Kingdom+" lost the whole army")
+			}
+		}
+	}
+}
+
+func (rm *warR) run(ms int64) {
+	if !rm.Started || rm.Winner != "" {
+		rm.tick = ms
+		return
+	}
+	for n := 0; ms-rm.tick >= 250 && n < 240; n++ {
+		rm.tick += 250
+		rm.step(.25)
+	}
+	alive := []*warP{}
+	for _, p := range rm.P {
+		if !p.Out && ms-p.seen > 60000 {
+			p.Out = true
+			rm.say("", p.Kingdom+" abandoned the war")
+		}
+		if !p.Out {
+			alive = append(alive, p)
+		}
+	}
+	if len(alive) == 1 {
+		rm.Winner = alive[0].ID
+		rm.say("", alive[0].Kingdom+" rules all four kingdoms")
+	}
+}
+
+func warH(w http.ResponseWriter, r *http.Request) {
+	who := acAuth(w, r)
+	if who == nil {
+		return
+	}
+	var b struct {
+		Act, Code, Kingdom, Look, Weapon, Armour, Mount, Strat, Target, Move string
+		Archers                                                             int
+		X, Y                                                                float64
+	}
+	if !acBody(w, r, &b) {
+		return
+	}
+	mu.Lock()
+	if b.Weapon != "sword" && !ownsSkin(who.ID, "w_"+b.Weapon) {
+		b.Weapon = "sword"
+	}
+	if !ownsSkin(who.ID, "a_"+b.Armour) {
+		b.Armour = ""
+	}
+	if !ownsSkin(who.ID, "m_"+b.Mount) {
+		b.Mount = ""
+	}
+	if ownsFree := b.Look == "roman" || b.Look == "knight" || b.Look == "viking" || b.Look == "warrior"; !ownsFree && !ownsSkin(who.ID, b.Look) {
+		b.Look = "roman"
+	}
+	mu.Unlock()
+	warMu.Lock()
+	defer warMu.Unlock()
+	ms := time.Now().UnixMilli()
+	for code, rm := range warRooms {
+		fresh := false
+		for _, p := range rm.P {
+			fresh = fresh || ms-p.seen < 120000
+		}
+		if !fresh {
+			delete(warRooms, code)
+		}
+	}
+	rm := warRooms[b.Code]
+	if b.Act == "join" {
+		if b.Code == "" {
+			for _, x := range warRooms {
+				if !x.Started && len(x.P) < 4 {
+					rm = x
+					break
+				}
+			}
+			if rm == nil {
+				rm = &warR{Code: strconv.FormatInt(ms%1679616+1679616, 36), tick: ms}
+				warRooms[rm.Code] = rm
+			}
+		}
+		if rm == nil {
+			fail(w, 404, "No war room has that code")
+			return
+		}
+		if rm.find(who.ID) == nil {
+			if rm.Started || len(rm.P) >= 4 {
+				fail(w, 409, "That war is full or has started")
+				return
+			}
+			used := map[int]bool{}
+			for _, p := range rm.P {
+				used[p.Slot] = true
+			}
+			slot := 0
+			for used[slot] {
+				slot++
+			}
+			arch := math.Max(0, math.Min(60, float64(b.Archers)))
+			kingdom := b.Kingdom
+			if len(kingdom) < 2 || len(kingdom) > 24 {
+				kingdom = who.Name
+			}
+			strat := "Shield Wall"
+			for name, s := range warStrats {
+				if s.Weapon == b.Weapon {
+					strat = name
+					break
+				}
+			}
+			rm.P = append(rm.P, &warP{ID: who.ID, Name: who.Name, Kingdom: kingdom, Look: b.Look, Weapon: b.Weapon, Armour: b.Armour, Mount: b.Mount,
+				Strat: strat, Move: "hold", Melee: 100 - arch, Arch: arch, Slot: slot, X: warHomes[slot][0], Y: warHomes[slot][1], seen: ms})
+		}
+	}
+	if rm == nil || rm.find(who.ID) == nil {
+		fail(w, 404, "You are not in a war")
+		return
+	}
+	me := rm.find(who.ID)
+	me.seen = ms
+	rm.run(ms)
+	switch b.Act {
+	case "start":
+		if !rm.Started && len(rm.P) >= 2 {
+			rm.Started, rm.tick = true, ms
+			rm.say("", "The war has begun")
+		}
+	case "order":
+		if rm.Started && !me.Out && rm.Winner == "" {
+			if s, ok := warStrats[b.Strat]; ok && s.Weapon == me.Weapon {
+				me.Strat = b.Strat
+			}
+			t := rm.find(b.Target)
+			if b.Move == "go" && b.X >= 0 && b.X <= 100 && b.Y >= 0 && b.Y <= 100 {
+				me.Move, me.Target, me.GX, me.GY = "go", "", b.X, b.Y
+			}
+			if b.Move == "split" {
+				me.Wing, me.WX, me.WY, me.WTarget = !me.Wing, me.X, me.Y, ""
+			}
+			if b.Move == "wing" && me.Wing && t != nil && t != me && !t.Out && me.WTarget != t.ID {
+				me.WTarget = t.ID
+				rm.say(t.ID, me.Kingdom+" sent a wing against "+t.Kingdom)
+			}
+			if b.Move == "attack" && t != nil && t != me && !t.Out {
+				if me.Move != "attack" || me.Target != t.ID {
+					rm.say(t.ID, me.Kingdom+" is marching on "+t.Kingdom)
+				}
+				me.Move, me.Target = "attack", t.ID
+			} else if (b.Move == "castle" || b.Move == "hold") && me.Move != b.Move {
+				me.Move, me.Target = b.Move, ""
+				if b.Move == "castle" {
+					rm.say("", me.Kingdom+" is retreating to their castle")
+				}
+			}
+		}
+	case "leave":
+		me.Out = true
+		if !rm.Started {
+			for i, p := range rm.P {
+				if p == me {
+					rm.P = append(rm.P[:i], rm.P[i+1:]...)
+					break
+				}
+			}
+		}
+	}
+	strats := []string{}
+	for name, s := range warStrats {
+		if s.Weapon == me.Weapon {
+			strats = append(strats, name)
+		}
+	}
+	sort.Strings(strats)
+	js(w, map[string]any{"code": rm.Code, "started": rm.Started, "winner": rm.Winner, "players": rm.P, "events": rm.Events, "me": me.ID, "strats": strats})
+}
+
 // voiceReportH records a complaint about a player's voice chat for admins to review.
 func voiceReportH(w http.ResponseWriter, r *http.Request) {
 	who := acAuth(w, r)
@@ -13295,7 +13644,7 @@ func voiceReportH(w http.ResponseWriter, r *http.Request) {
 }
 
 // Amlink Store characters. The server owns the prices.
-var skinPrice = map[string]int{"armour": 800, "goldcar": 400, "tactical": 500, "egypt": 400, "spartan": 600, "saxon": 300}
+var skinPrice = map[string]int{"w_spear": 400, "w_bow": 400, "w_axe": 500, "w_lance": 600, "a_chain": 500, "a_plate": 1000, "m_horse": 600, "m_chariot": 1200, "armour": 800, "goldcar": 400, "tactical": 500, "egypt": 400, "spartan": 600, "saxon": 300}
 
 func ownsSkin(id, k string) bool {
 	b := x11().Skins[id]
@@ -14598,7 +14947,7 @@ func acJanitor() {
 
 func init() {
 	for path, h := range map[string]http.HandlerFunc{
-		"/api/city/join": acJoinH, "/api/city/worlds": acWorldsH, "/api/city/lobbies": acLobbiesH, "/api/city/admin": acAdminH, "/api/air/sync": airSyncH, "/api/city/sync": acSyncH, "/api/city/emote": acEmoteH, "/api/city/voice": acVoiceH, "/api/city/hurt": acHurtH, "/api/store/skins": skinsH, "/api/city/voicereport": voiceReportH, "/api/city/zone": acZoneH,
+		"/api/city/join": acJoinH, "/api/city/worlds": acWorldsH, "/api/city/lobbies": acLobbiesH, "/api/city/admin": acAdminH, "/api/air/sync": airSyncH, "/api/city/sync": acSyncH, "/api/city/emote": acEmoteH, "/api/city/voice": acVoiceH, "/api/war": warH, "/api/city/hurt": acHurtH, "/api/store/skins": skinsH, "/api/city/voicereport": voiceReportH, "/api/city/zone": acZoneH,
 		"/api/city/leave": acLeaveH, "/api/city/me": acMeH, "/api/city/look": acLookH, "/api/city/car": acCarH, "/api/city/land": acLandH, "/api/city/landbuy": acLandBuyH, "/api/city/landbuild": acLandBuildH, "/api/city/landhouse": acLandHouseH, "/api/city/housefight": acHouseFightH, "/api/city/alerts": acAlertsH, "/api/city/landcollect": acLandCollectH, "/api/city/landsell": acLandSellH, "/api/city/apt": acAptH,
 		"/api/city/aptview": acAptViewH, "/api/city/buy": acBuyH, "/api/city/report": acReportH, "/api/city/homes": acHomesH, "/api/city/reports": acReportsH,
 		"/api/city/reward": acRewardH,
