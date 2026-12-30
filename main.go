@@ -13570,6 +13570,9 @@ func warH(w http.ResponseWriter, r *http.Request) {
 			if b.Move == "go" && b.X >= 0 && b.X <= 100 && b.Y >= 0 && b.Y <= 100 {
 				me.Move, me.Target, me.GX, me.GY = "go", "", b.X, b.Y
 			}
+			if b.Move == "storm" && t != nil && t.ID != me.ID && !t.Out {
+				rm.Winner = me.ID // palace taken: match over
+			}
 			if b.Move == "split" {
 				me.Wing, me.WX, me.WY, me.WTarget = !me.Wing, me.X, me.Y, ""
 			}
