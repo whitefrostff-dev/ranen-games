@@ -13271,6 +13271,9 @@ type warP struct {
 	Slot                                                                int
 	Castle, Out                                                         bool
 	seen                                                                int64
+	PX, PY, PH, PL float64 // commander pose, shared so every screen draws the same army
+	Ride, Posed    bool
+	ramAt          int64
 }
 type warEv struct {
 	N           int
@@ -13278,9 +13281,11 @@ type warEv struct {
 }
 type warR struct {
 	Code, Winner string
+	Mode         string // "" free for all, "solo" 1v1, "duo" 2v2
 	P            []*warP
 	Started      bool
 	Events       []warEv
+	Gates        [4]int // damage to each city gate
 	tick         int64
 }
 
@@ -13310,6 +13315,16 @@ func (rm *warR) say(about, text string) {
 	if len(rm.Events) > 12 {
 		rm.Events = rm.Events[1:]
 	}
+}
+
+// ally: in duo, slots 0+2 fight slots 1+3
+func (rm *warR) ally(a, b *warP) bool { return rm.Mode == "duo" && a.Slot%2 == b.Slot%2 }
+
+func warSize(mode string) int {
+	if mode == "solo" {
+		return 2
+	}
+	return 4
 }
 
 func (rm *warR) find(id string) *warP {
@@ -13382,7 +13397,7 @@ func (rm *warR) step(dt float64) {
 	}
 	for _, a := range bodies {
 		for _, b := range bodies {
-			if a.p == b.p {
+			if a.p == b.p || rm.ally(a.p, b.p) {
 				continue
 			}
 			s, d := warStrats[a.p.Strat], math.Hypot(a.x-b.x, a.y-b.y)
@@ -13456,7 +13471,8 @@ func (rm *warR) run(ms int64) {
 			alive = append(alive, p)
 		}
 	}
-	if len(alive) == 1 {
+	oneTeam := rm.Mode == "duo" && len(alive) == 2 && rm.ally(alive[0], alive[1])
+	if len(alive) == 1 || oneTeam {
 		rm.Winner = alive[0].ID
 		rm.say("", alive[0].Kingdom+" rules all four kingdoms")
 	}
@@ -13468,7 +13484,9 @@ func warH(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var b struct {
-		Act, Code, Kingdom, Look, Weapon, Armour, Mount, Strat, Target, Move string
+		Act, Code, Kingdom, Look, Weapon, Armour, Mount, Strat, Target, Move, Mode string
+		H, Lift float64
+		Ride bool
 		Archers                                                             int
 		X, Y                                                                float64
 	}
@@ -13505,13 +13523,16 @@ func warH(w http.ResponseWriter, r *http.Request) {
 	if b.Act == "join" {
 		if b.Code == "" {
 			for _, x := range warRooms {
-				if !x.Started && len(x.P) < 4 {
+				if !x.Started && x.Mode == b.Mode && len(x.P) < warSize(x.Mode) {
 					rm = x
 					break
 				}
 			}
 			if rm == nil {
 				rm = &warR{Code: strconv.FormatInt(ms%1679616+1679616, 36), tick: ms}
+				if b.Mode == "solo" || b.Mode == "duo" {
+					rm.Mode = b.Mode
+				}
 				warRooms[rm.Code] = rm
 			}
 		}
@@ -13520,7 +13541,7 @@ func warH(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if rm.find(who.ID) == nil {
-			if rm.Started || len(rm.P) >= 4 {
+			if rm.Started || len(rm.P) >= warSize(rm.Mode) {
 				fail(w, 409, "That war is full or has started")
 				return
 			}
@@ -13557,7 +13578,7 @@ func warH(w http.ResponseWriter, r *http.Request) {
 	rm.run(ms)
 	switch b.Act {
 	case "start":
-		if !rm.Started && len(rm.P) >= 2 {
+		if !rm.Started && len(rm.P) >= 2 && (rm.Mode == "" || len(rm.P) == warSize(rm.Mode)) {
 			rm.Started, rm.tick = true, ms
 			rm.say("", "The war has begun")
 		}
@@ -13567,11 +13588,22 @@ func warH(w http.ResponseWriter, r *http.Request) {
 				me.Strat = b.Strat
 			}
 			t := rm.find(b.Target)
+			if t != nil && rm.ally(me, t) {
+				t = nil // never target a teammate
+			}
 			if b.Move == "go" && b.X >= 0 && b.X <= 100 && b.Y >= 0 && b.Y <= 100 {
 				me.Move, me.Target, me.GX, me.GY = "go", "", b.X, b.Y
 			}
 			if b.Move == "storm" && t != nil && t.ID != me.ID && !t.Out {
 				rm.Winner = me.ID // palace taken: match over
+			}
+			if b.Move == "pose" && b.X >= 0 && b.X <= 100 && b.Y >= 0 && b.Y <= 100 {
+				me.PX, me.PY, me.PH, me.PL = b.X, b.Y, b.H, math.Max(0, math.Min(8, b.Lift))
+				me.Ride, me.Posed = b.Ride, true
+			}
+			if s := int(b.X); b.Move == "ram" && s >= 0 && s < 4 && s != me.Slot && !(rm.Mode == "duo" && s%2 == me.Slot%2) && ms-me.ramAt >= 300 {
+				me.ramAt = ms
+				rm.Gates[s] += 8
 			}
 			if b.Move == "split" {
 				me.Wing, me.WX, me.WY, me.WTarget = !me.Wing, me.X, me.Y, ""
@@ -13610,7 +13642,7 @@ func warH(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	sort.Strings(strats)
-	js(w, map[string]any{"code": rm.Code, "started": rm.Started, "winner": rm.Winner, "players": rm.P, "events": rm.Events, "me": me.ID, "strats": strats})
+	js(w, map[string]any{"code": rm.Code, "started": rm.Started, "winner": rm.Winner, "gates": rm.Gates, "mode": rm.Mode, "players": rm.P, "events": rm.Events, "me": me.ID, "strats": strats})
 }
 
 // voiceReportH records a complaint about a player's voice chat for admins to review.
